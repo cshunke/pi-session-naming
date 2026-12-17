@@ -40,24 +40,46 @@ const MAX_PROMPT_CHARS = 2000;
 const MAX_RENAME_CONTEXT_CHARS = 1000;
 const MAX_AUTO_ATTEMPTS = 3;
 const REQUEST_TIMEOUT_MS = 30_000;
+const MAX_TITLE_TOKENS = 4096;
+const MAX_HEADING_READ_BYTES = 4096;
+const MAX_HEADING_CHARS = 120;
+const MAX_FIRST_PROMPT_CHARS = 320;
+const MAX_PATH_CHARS = 240;
 
-const AUTO_SYSTEM_PROMPT = [
-	"You name coding sessions from the user's first message and the session context. Reply with JSON only, no code fences: {\"project\": \"\", \"title\": \"\"}",
-	"Rules:",
-	'- "title": the goal as a short, specific noun phrase in the same language as the user\'s message, whatever language it is. Never translate it. Name the concrete subject, bug, or action (for example "登录按钮问题", "Login button bug", or "XSS 修复"); never a vague label like "漏洞修复", "问题修复", "bug fix", or "代码修改". Be specific when several items matter (for example "XSS 与文件服务漏洞修复").',
-	'- "project": the customer, project, or product name when clearly identified in the user message or session context (prefer the user\'s own name); never an internal repository, file, module, or component name; ignore generic directories like Downloads, Desktop, home, tmp; "" if unclear.',
-	'- Do not repeat the project name inside "title". The final name is "<project>-<title>" when "project" is set, otherwise "<title>".',
-	'- Keep "title" short but specific: 2-8 words, or up to about 20 characters for languages without spaces. No quotes, trailing punctuation, or emoji.',
-].join("\n");
+const JSON_REPLY_RULE = 'Reply with JSON only, no code fences: {"project": "", "title": ""}';
 
-const RENAME_SYSTEM_PROMPT = [
-	"Generate a short session name from the conversation and the session context. Reply with JSON only, no code fences: {\"project\": \"\", \"title\": \"\"}",
-	"Rules:",
-	'- "title": the main topic as a short, specific phrase in the same language as the conversation, whatever language it is. Never translate it. Name the concrete subject, bug, or action (for example "修复登录问题", "Fix login bug", or "XSS 防护修复"); never a vague label like "漏洞修复", "问题修复", "bug fix", or "代码修改". Be specific when several items matter (for example "XSS 与文件服务漏洞修复").',
-	'- "project": the customer, project, or product name when the conversation or session context clearly identifies it (check first_prompt and project hints too); never an internal repository, file, module, or component name; ignore generic directories like Downloads, Desktop, home, tmp; "" if unclear.',
-	'- Do not repeat the project name inside "title". The final name is "<project>-<title>" when "project" is set, otherwise "<title>".',
-	'- Keep "title" short but specific: 2-6 words, or up to about 18 characters for languages without spaces. No quotes, trailing punctuation, or emoji.',
-].join("\n");
+interface SystemPromptParts {
+	intro: string;
+	titleRule: string;
+	projectRule: string;
+	lengthRule: string;
+}
+
+/** Build the shared system-prompt scaffold so both naming modes use identical rules. */
+function buildSystemPrompt(parts: SystemPromptParts): string {
+	return [
+		`${parts.intro} ${JSON_REPLY_RULE}`,
+		"Rules:",
+		`- "title": ${parts.titleRule}`,
+		`- "project": ${parts.projectRule}`,
+		'- Do not repeat the project name inside "title". The final name is "<project>-<title>" when "project" is set, otherwise "<title>".',
+		`- ${parts.lengthRule}`,
+	].join("\n");
+}
+
+const AUTO_SYSTEM_PROMPT = buildSystemPrompt({
+	intro: "You name coding sessions from the user's first message and the session context.",
+	titleRule: `the goal as a short, specific noun phrase in the same language as the user's message, whatever language it is. Never translate it. Name the concrete subject, bug, or action (for example "登录按钮问题", "Login button bug", or "XSS 修复"); never a vague label like "漏洞修复", "问题修复", "bug fix", or "代码修改". Be specific when several items matter (for example "XSS 与文件服务漏洞修复").`,
+	projectRule: `the customer, project, or product name when clearly identified in the user message or session context (prefer the user's own name); never an internal repository, file, module, or component name; ignore generic directories like Downloads, Desktop, home, tmp; "" if unclear.`,
+	lengthRule: `Keep "title" short but specific: 2-8 words, or up to about 20 characters for languages without spaces. No quotes, trailing punctuation, or emoji.`,
+});
+
+const RENAME_SYSTEM_PROMPT = buildSystemPrompt({
+	intro: "Generate a short session name from the conversation and the session context.",
+	titleRule: `the main topic as a short, specific phrase in the same language as the conversation, whatever language it is. Never translate it. Name the concrete subject, bug, or action (for example "修复登录问题", "Fix login bug", or "XSS 防护修复"); never a vague label like "漏洞修复", "问题修复", "bug fix", or "代码修改". Be specific when several items matter (for example "XSS 与文件服务漏洞修复").`,
+	projectRule: `the customer, project, or product name when the conversation or session context clearly identifies it (check first_prompt and project hints too); never an internal repository, file, module, or component name; ignore generic directories like Downloads, Desktop, home, tmp; "" if unclear.`,
+	lengthRule: `Keep "title" short but specific: 2-6 words, or up to about 18 characters for languages without spaces. No quotes, trailing punctuation, or emoji.`,
+});
 
 export interface TitleModelLike {
 	provider: string;
@@ -167,12 +189,12 @@ function readFileStart(file: string, maxBytes: number): string | null {
 }
 
 function firstHeading(file: string): string | null {
-	const raw = readFileStart(file, 4096);
+	const raw = readFileStart(file, MAX_HEADING_READ_BYTES);
 	if (!raw) return null;
 	const text = raw.replace(/^\uFEFF/, "").replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, "");
 	for (const line of text.split(/\r?\n/)) {
 		const match = /^#\s+(.+?)\s*#*\s*$/.exec(line.trim());
-		if (match) return clipHead(match[1], 120);
+		if (match) return clipHead(match[1], MAX_HEADING_CHARS);
 	}
 	return null;
 }
@@ -193,7 +215,7 @@ export function buildProjectContext(cwd: string, firstPrompt?: string | null): s
 	const lines = ["<session_context>"];
 	if (firstPrompt) {
 		const oneLine = firstPrompt.replace(/\s+/g, " ").trim();
-		if (oneLine) lines.push(`first_prompt: ${clipHead(oneLine, 320)}`);
+		if (oneLine) lines.push(`first_prompt: ${clipHead(oneLine, MAX_FIRST_PROMPT_CHARS)}`);
 	}
 	if (!cwd) {
 		lines.push("</session_context>");
@@ -203,7 +225,7 @@ export function buildProjectContext(cwd: string, firstPrompt?: string | null): s
 	const root = findProjectRoot(absolute);
 	const name = basename(root);
 	if (name) lines.push(`directory: ${name}`);
-	lines.push(`path: ${clipHead(absolute, 240)}`);
+	lines.push(`path: ${clipHead(absolute, MAX_PATH_CHARS)}`);
 	const readme =
 		firstHeading(join(root, "README.md")) ?? (root !== absolute ? firstHeading(join(absolute, "README.md")) : null);
 	const agents =
@@ -401,24 +423,21 @@ function titleReasoningOption(model: Model<any>): "off" | null {
 	return "off";
 }
 
-async function generateTitle(
-	ctx: ExtensionContext,
-	source: TitleSource,
-	input: string,
-	signal: AbortSignal,
-): Promise<TitleResult> {
-	const model = resolveTitleModel(ctx);
-	if (!model) throw new TitleError("no model available", false);
-	if (!hasAuth(ctx, model)) throw new TitleError(`no credentials for ${model.provider}/${model.id}`, false);
-
+function buildTitleSystemPrompt(ctx: ExtensionContext, source: TitleSource): string {
 	const basePrompt = source === "auto" ? AUTO_SYSTEM_PROMPT : RENAME_SYSTEM_PROMPT;
 	const firstPrompt = source === "rename" ? firstUserText(ctx.sessionManager.getBranch()) : null;
 	const context = buildProjectContext(ctx.cwd || "", firstPrompt);
-	const systemPrompt = context ? `${basePrompt}\n\n${context}` : basePrompt;
-	const text = source === "auto" ? clipHead(input, MAX_PROMPT_CHARS) : input;
+	return context ? `${basePrompt}\n\n${context}` : basePrompt;
+}
 
+async function requestTitle(
+	ctx: ExtensionContext,
+	model: Model<any>,
+	systemPrompt: string,
+	text: string,
+	signal: AbortSignal,
+): Promise<AssistantMessage> {
 	const reasoningOption = titleReasoningOption(model);
-	let message: AssistantMessage;
 	try {
 		const stream = ctx.modelRegistry.streamSimple(
 			model,
@@ -434,7 +453,7 @@ async function generateTitle(
 			},
 			{
 				// Thinking shares max_tokens with the title, so leave room for both.
-				maxTokens: 4096,
+				maxTokens: MAX_TITLE_TOKENS,
 				...(reasoningOption ? { reasoning: reasoningOption } : {}),
 				cacheRetention: "none",
 				// Keep this request out of the main conversation's provider-side
@@ -447,39 +466,75 @@ async function generateTitle(
 				maxRetries: 0,
 			},
 		);
-		message = await stream.result();
+		const message = await stream.result();
+		if (signal.aborted) throw new Error("request timed out");
+		if (message.stopReason === "error") throw new Error(message.errorMessage || "model request failed");
+		return message;
 	} catch (error) {
 		if (signal.aborted) throw new Error("request timed out");
 		throw error;
 	}
+}
 
-	if (signal.aborted) throw new Error("request timed out");
-	if (message.stopReason === "error") throw new Error(message.errorMessage || "model request failed");
+async function generateTitle(
+	ctx: ExtensionContext,
+	source: TitleSource,
+	input: string,
+	signal: AbortSignal,
+): Promise<TitleResult> {
+	const model = resolveTitleModel(ctx);
+	if (!model) throw new TitleError("no model available", false);
+	if (!hasAuth(ctx, model)) throw new TitleError(`no credentials for ${model.provider}/${model.id}`, false);
 
-	const raw = message.content
-		.filter((block): block is { type: "text"; text: string } => block.type === "text")
-		.map((block) => block.text)
-		.join("\n");
-	const title = composeGeneratedName(raw);
+	const systemPrompt = buildTitleSystemPrompt(ctx, source);
+	const text = source === "auto" ? clipHead(input, MAX_PROMPT_CHARS) : input;
+	const message = await requestTitle(ctx, model, systemPrompt, text, signal);
+	const title = composeGeneratedName(textOf(message.content));
 	if (!title) {
 		throw new Error(message.stopReason === "length" ? "title was cut off by the token limit" : "model returned no title");
 	}
 	return { title, message };
 }
 
-export default function (pi: ExtensionAPI) {
+interface StoredTitleState {
+	aiTitle: string | null;
+	nameEntryId: string | null;
+	latestInfoId: string | null;
+	hasMarker: boolean;
+}
+
+/** Read the latest AI title marker and latest session_info id from the session log. */
+function readStoredTitleState(entries: readonly SessionEntry[]): StoredTitleState {
+	let aiTitle: string | null = null;
+	let nameEntryId: string | null = null;
+	let latestInfoId: string | null = null;
+	for (const entry of entries) {
+		if (entry.type === "custom" && entry.customType === MARKER) {
+			const data = entry.data as MarkerData | null;
+			if (data && typeof data.title === "string") {
+				aiTitle = data.title;
+				nameEntryId = typeof data.nameEntryId === "string" ? data.nameEntryId : null;
+			}
+		} else if (entry.type === "session_info") {
+			latestInfoId = entry.id;
+		}
+	}
+	return { aiTitle, nameEntryId, latestInfoId, hasMarker: aiTitle !== null };
+}
+
+export default function autoSessionNaming(pi: ExtensionAPI) {
 	// Subagent runners host child sessions in a process that loads ambient
 	// extensions; those children are not user sessions.
 	if (process.env.PI_SUBAGENT_CHILD === "1") return;
 
 	let sessionEpoch = 0;
 	let commandEpoch = 0;
-	let stop = false;
+	let autoNamingStopped = false;
 	let autoRunning = false;
 	let attempts = 0;
 	let autoController: AbortController | null = null;
 	let commandController: AbortController | null = null;
-	let pendingSelfName: string | null = null;
+	let expectedSelfName: string | null = null;
 	let aiTitle: string | null = null;
 	let userTitle: string | null = null;
 
@@ -505,11 +560,11 @@ export default function (pi: ExtensionAPI) {
 
 	/** Make an AI title the visible session name and record that it owns that name. */
 	const applyAiTitle = (ctx: ExtensionContext, title: string) => {
-		pendingSelfName = title;
+		expectedSelfName = title;
 		pi.setSessionName(title);
 		aiTitle = title;
 		userTitle = null;
-		stop = true;
+		autoNamingStopped = true;
 		pi.appendEntry(MARKER, { title, nameEntryId: latestSessionInfoId(ctx) });
 	};
 
@@ -533,11 +588,42 @@ export default function (pi: ExtensionAPI) {
 		}
 	};
 
+	const runAutoTitle = async (
+		ctx: ExtensionContext,
+		input: string,
+		myEpoch: number,
+		abort: AbortController,
+		timer: ReturnType<typeof setTimeout>,
+	) => {
+		try {
+			const result = await generateTitle(ctx, "auto", input, abort.signal);
+			if (myEpoch !== sessionEpoch) return;
+			recordUsage(result, "auto");
+			attempts = 0;
+			// A user name appearing while this was generating wins: keep the
+			// AI title in its own layer and never overwrite the visible name.
+			if (userTitle !== null || pi.getSessionName()) {
+				recordHiddenAiTitle(result.title);
+			} else {
+				applyAiTitle(ctx, result.title);
+			}
+		} catch (error) {
+			if (myEpoch !== sessionEpoch) return;
+			attempts += 1;
+			const fatal = error instanceof TitleError && !error.retryable;
+			if (fatal || attempts >= MAX_AUTO_ATTEMPTS) autoNamingStopped = true;
+		} finally {
+			clearTimeout(timer);
+			if (autoController === abort) autoController = null;
+			if (myEpoch === sessionEpoch) autoRunning = false;
+		}
+	};
+
 	const startAutoTitle = (ctx: ExtensionContext, prompt: string) => {
-		if (stop || autoRunning) return;
+		if (autoNamingStopped || autoRunning) return;
 		if (ctx.mode === "print" || ctx.mode === "json") return;
 		if (pi.getSessionName()) {
-			stop = true;
+			autoNamingStopped = true;
 			return;
 		}
 		const input = firstUserText(ctx.sessionManager.getBranch()) ?? prompt;
@@ -548,30 +634,24 @@ export default function (pi: ExtensionAPI) {
 		const abort = new AbortController();
 		autoController = abort;
 		const timer = setTimeout(() => abort.abort(), REQUEST_TIMEOUT_MS);
-		void (async () => {
-			try {
-				const result = await generateTitle(ctx, "auto", input, abort.signal);
-				if (myEpoch !== sessionEpoch) return;
-				recordUsage(result, "auto");
-				attempts = 0;
-				// A user name appearing while this was generating wins: keep the
-				// AI title in its own layer and never overwrite the visible name.
-				if (userTitle !== null || pi.getSessionName()) {
-					recordHiddenAiTitle(result.title);
-				} else {
-					applyAiTitle(ctx, result.title);
-				}
-			} catch (error) {
-				if (myEpoch !== sessionEpoch) return;
-				attempts += 1;
-				const fatal = error instanceof TitleError && !error.retryable;
-				if (fatal || attempts >= MAX_AUTO_ATTEMPTS) stop = true;
-			} finally {
-				clearTimeout(timer);
-				if (autoController === abort) autoController = null;
-				if (myEpoch === sessionEpoch) autoRunning = false;
-			}
-		})();
+		void runAutoTitle(ctx, input, myEpoch, abort, timer);
+	};
+
+	const restoreSessionState = (ctx: ExtensionContext) => {
+		const stored = readStoredTitleState(ctx.sessionManager.getEntries());
+		aiTitle = stored.aiTitle;
+		const current = pi.getSessionName();
+		if (!current) {
+			autoNamingStopped = false;
+			return;
+		}
+		const ownedByAi = Boolean(
+			stored.hasMarker &&
+				((stored.nameEntryId && stored.latestInfoId === stored.nameEntryId) ||
+					(!stored.nameEntryId && stored.aiTitle === current)),
+		);
+		if (!ownedByAi) userTitle = current;
+		autoNamingStopped = true;
 	};
 
 	pi.on("session_start", async (_event, ctx) => {
@@ -579,40 +659,10 @@ export default function (pi: ExtensionAPI) {
 		commandEpoch += 1;
 		abortAuto();
 		abortCommand();
-		pendingSelfName = null;
+		expectedSelfName = null;
 		attempts = 0;
 		userTitle = null;
-
-		const entries = ctx.sessionManager.getEntries();
-		let latestMarker: { title: string; nameEntryId: string | null } | null = null;
-		let latestInfo: { id: string } | null = null;
-		for (const entry of entries) {
-			if (entry.type === "custom" && entry.customType === MARKER) {
-				const data = entry.data as MarkerData | null | undefined;
-				if (data && typeof data.title === "string") {
-					latestMarker = {
-						title: data.title,
-						nameEntryId: typeof data.nameEntryId === "string" ? data.nameEntryId : null,
-					};
-				}
-			} else if (entry.type === "session_info") {
-				latestInfo = { id: entry.id };
-			}
-		}
-		aiTitle = latestMarker?.title ?? null;
-
-		const current = pi.getSessionName();
-		if (current) {
-			const ownedByAi = Boolean(
-				latestMarker &&
-					((latestMarker.nameEntryId && latestInfo && latestInfo.id === latestMarker.nameEntryId) ||
-						(!latestMarker.nameEntryId && latestMarker.title === current)),
-			);
-			if (!ownedByAi) userTitle = current;
-			stop = true;
-		} else {
-			stop = false;
-		}
+		restoreSessionState(ctx);
 	});
 
 	pi.on("session_shutdown", async () => {
@@ -623,8 +673,8 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("session_info_changed", async (event, ctx) => {
-		if (pendingSelfName !== null && event.name === pendingSelfName) {
-			pendingSelfName = null;
+		if (expectedSelfName !== null && event.name === expectedSelfName) {
+			expectedSelfName = null;
 			return;
 		}
 		// Changed outside this extension. A pending /rename generation is
@@ -634,7 +684,7 @@ export default function (pi: ExtensionAPI) {
 		abortCommand();
 		if (event.name) {
 			userTitle = event.name;
-			stop = true;
+			autoNamingStopped = true;
 			return;
 		}
 		// Visible name cleared: fall back to the stored AI title, if any.
@@ -642,7 +692,7 @@ export default function (pi: ExtensionAPI) {
 		if (aiTitle) {
 			applyAiTitle(ctx, aiTitle);
 		} else {
-			stop = false;
+			autoNamingStopped = false;
 			attempts = 0;
 		}
 	});
@@ -652,21 +702,68 @@ export default function (pi: ExtensionAPI) {
 		startAutoTitle(ctx, event.prompt ?? "");
 	});
 
+	const renameManually = (ctx: ExtensionContext, name: string) => {
+		commandEpoch += 1;
+		abortCommand();
+		expectedSelfName = name;
+		userTitle = name;
+		autoNamingStopped = true;
+		pi.setSessionName(name);
+		if (ctx.hasUI) ctx.ui.notify(`Session renamed to: ${name}`, "info");
+	};
+
+	const failureMessage = (error: unknown): string => {
+		if (error instanceof Error && error.name === "AbortError") return "request timed out";
+		return error instanceof Error ? error.message : String(error);
+	};
+
+	const runRename = async (
+		ctx: ExtensionContext,
+		excerpt: string,
+		myCommandEpoch: number,
+		mySessionEpoch: number,
+		abort: AbortController,
+		timer: ReturnType<typeof setTimeout>,
+	) => {
+		try {
+			const result = await generateTitle(ctx, "rename", excerpt, abort.signal);
+			if (myCommandEpoch !== commandEpoch || mySessionEpoch !== sessionEpoch) return;
+			recordUsage(result, "rename");
+			expectedSelfName = result.title;
+			userTitle = result.title;
+			autoNamingStopped = true;
+			pi.setSessionName(result.title);
+			if (ctx.hasUI) ctx.ui.notify(`Session renamed to: ${result.title}`, "info");
+		} catch (error) {
+			if (myCommandEpoch !== commandEpoch || mySessionEpoch !== sessionEpoch) return;
+			if (ctx.hasUI) ctx.ui.notify(`Could not generate a name: ${failureMessage(error)}`, "warning");
+		} finally {
+			clearTimeout(timer);
+			if (commandController === abort) commandController = null;
+		}
+	};
+
+	const startRename = (ctx: ExtensionContext, excerpt: string) => {
+		commandEpoch += 1;
+		abortCommand();
+		const myCommandEpoch = commandEpoch;
+		const mySessionEpoch = sessionEpoch;
+		const abort = new AbortController();
+		commandController = abort;
+		const timer = setTimeout(() => abort.abort(), REQUEST_TIMEOUT_MS);
+		if (ctx.hasUI) ctx.ui.notify("Generating a session name…", "info");
+		// Do not block the prompt while the model names the session.
+		void runRename(ctx, excerpt, myCommandEpoch, mySessionEpoch, abort, timer);
+	};
+
 	pi.registerCommand("rename", {
 		description: "Rename this session; without a name, generate one from the conversation",
 		handler: async (args, ctx) => {
 			const manual = sanitizeName(args ?? "");
 			if (manual) {
-				commandEpoch += 1;
-				abortCommand();
-				pendingSelfName = manual;
-				userTitle = manual;
-				stop = true;
-				pi.setSessionName(manual);
-				if (ctx.hasUI) ctx.ui.notify(`Session renamed to: ${manual}`, "info");
+				renameManually(ctx, manual);
 				return;
 			}
-
 			const excerpt = buildRenameExcerpt(ctx.sessionManager.getBranch());
 			if (!excerpt) {
 				if (ctx.hasUI) {
@@ -674,40 +771,7 @@ export default function (pi: ExtensionAPI) {
 				}
 				return;
 			}
-
-			commandEpoch += 1;
-			abortCommand();
-			const myCommandEpoch = commandEpoch;
-			const mySessionEpoch = sessionEpoch;
-			const abort = new AbortController();
-			commandController = abort;
-			const timer = setTimeout(() => abort.abort(), REQUEST_TIMEOUT_MS);
-			if (ctx.hasUI) ctx.ui.notify("Generating a session name…", "info");
-			// Do not block the prompt while the model names the session.
-			void (async () => {
-				try {
-					const result = await generateTitle(ctx, "rename", excerpt, abort.signal);
-					if (myCommandEpoch !== commandEpoch || mySessionEpoch !== sessionEpoch) return;
-					recordUsage(result, "rename");
-					pendingSelfName = result.title;
-					userTitle = result.title;
-					stop = true;
-					pi.setSessionName(result.title);
-					if (ctx.hasUI) ctx.ui.notify(`Session renamed to: ${result.title}`, "info");
-				} catch (error) {
-					if (myCommandEpoch !== commandEpoch || mySessionEpoch !== sessionEpoch) return;
-					const message =
-						error instanceof Error && error.name === "AbortError"
-							? "request timed out"
-							: error instanceof Error
-								? error.message
-								: String(error);
-					if (ctx.hasUI) ctx.ui.notify(`Could not generate a name: ${message}`, "warning");
-				} finally {
-					clearTimeout(timer);
-					if (commandController === abort) commandController = null;
-				}
-			})();
+			startRename(ctx, excerpt);
 		},
 	});
 }

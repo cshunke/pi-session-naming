@@ -410,18 +410,18 @@ function resolveTitleModel(ctx: ExtensionContext): Model<any> | null {
 }
 
 /**
- * When a model cannot turn thinking off and its lowest level is "low" or
- * higher, passing "off" is clamped up to a forced thinking pass. Omitting the
- * option is usually faster for a short title: the provider falls back to its
- * default, often with no thinking. If "minimal" is supported, ask for "off"
- * so the adapter clamps to minimal.
+ * Pick a provider-neutral, type-valid reasoning level for title generation.
+ * Off is expressed by omitting `reasoning`. When the model hides off but
+ * supports minimal, request minimal explicitly; otherwise omit it so a short
+ * title does not get clamped up to a more expensive thinking level.
  */
-function titleReasoningOption(model: Model<any>): "off" | null {
+function titleReasoningOption(model: Model<any>): "minimal" | null {
 	const map = model.thinkingLevelMap;
-	if (map?.off !== null) return "off";
+	if (map?.off !== null) return null;
 	if (map?.minimal === null) return null;
-	return "off";
+	return "minimal";
 }
+
 
 function buildTitleSystemPrompt(ctx: ExtensionContext, source: TitleSource): string {
 	const basePrompt = source === "auto" ? AUTO_SYSTEM_PROMPT : RENAME_SYSTEM_PROMPT;

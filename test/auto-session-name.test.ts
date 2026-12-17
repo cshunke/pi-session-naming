@@ -27,6 +27,7 @@ type Reply = { text: string } | { error: string };
 
 type HarnessOptions = {
 	cwd?: string;
+	mode?: string;
 	active?: ModelSpec | null;
 	available?: ModelSpec[];
 	entries?: any[];
@@ -80,7 +81,7 @@ function createHarness(options: HarnessOptions = {}) {
 
 	const ctx: any = {
 		cwd: options.cwd ?? "",
-		mode: "interactive",
+		mode: options.mode ?? "interactive",
 		hasUI: true,
 		ui: {
 			notify: (text: string, level: string) => state.notifications.push(`${level}:${text}`),
@@ -467,4 +468,148 @@ test("subagent child processes do not register anything", () => {
 		if (previous === undefined) delete process.env.PI_SUBAGENT_CHILD;
 		else process.env.PI_SUBAGENT_CHILD = previous;
 	}
+});
+
+test("requestTitle sends only type-valid reasoning levels", async () => {
+	const plain = model("example", "example-large");
+	const h1 = createHarness({ active: plain, available: [plain], reply: named("acme", "Title one") });
+	extension(h1.pi);
+	await h1.start();
+	await h1.prompt("hello");
+	expect(h1.state.requests[0].options.reasoning).toBeUndefined();
+
+	const offHidden: ModelSpec = {
+		...model("example", "example-large-two"),
+		api: "openai-completions",
+		reasoning: true,
+		thinkingLevelMap: { off: null, minimal: "minimal" },
+	};
+	const h2 = createHarness({ active: offHidden, available: [offHidden], reply: named("acme", "Title two") });
+	extension(h2.pi);
+	await h2.start();
+	await h2.prompt("hello");
+	expect(h2.state.requests[0].options.reasoning).toBe("minimal");
+});
+
+test("auto naming is skipped in print and json modes", async () => {
+	for (const mode of ["print", "json"]) {
+		const large = model("example", "example-large");
+		const h = createHarness({ mode, active: large, available: [large], reply: named("acme", "Should not appear") });
+		extension(h.pi);
+		await h.start();
+		await h.prompt("hello");
+		expect(h.state.calls).toBe(0);
+		expect(h.state.name).toBeNull();
+	}
+});
+
+test("auto naming retries on later prompts up to three attempts", async () => {
+	const large = model("example", "example-large");
+	const h = createHarness({
+		active: large,
+		available: [large],
+		replies: [{ error: "temporary failure" }, { error: "temporary failure" }, { error: "temporary failure" }, named("acme", "Never used")],
+	});
+	extension(h.pi);
+	await h.start();
+	for (let i = 0; i < 4; i += 1) await h.prompt(`prompt ${i}`);
+	expect(h.state.calls).toBe(3);
+	expect(h.state.name).toBeNull();
+});
+
+test("auto naming stops immediately without credentials", async () => {
+	const large = model("example", "example-large");
+	const h = createHarness({ active: large, available: [large], hasAuth: false, reply: named("acme", "Never used") });
+	extension(h.pi);
+	await h.start();
+	await h.prompt("first");
+	await h.prompt("second");
+	expect(h.state.calls).toBe(0);
+	expect(h.state.name).toBeNull();
+});
+
+test("/rename reports generation failures without changing the name", async () => {
+	const entries = [userMsg("hello")];
+	const large = model("example", "example-large");
+	const h = createHarness({ entries, active: large, available: [large], reply: { error: "temporary failure" } });
+	extension(h.pi);
+	await h.start();
+	await h.invoke("rename", "");
+	await sleep(20);
+	expect(h.state.name).toBeNull();
+	expect(h.state.notifications).toContain("warning:Could not generate a name: temporary failure");
+});
+
+test("session_info_changed ignores our own name, then restores the AI title when cleared", async () => {
+	const large = model("example", "example-large");
+	const h = createHarness({ active: large, available: [large], reply: named("acme", "Auto title") });
+	extension(h.pi);
+	await h.start();
+	await h.prompt("hello");
+	expect(h.state.name).toBe("acme-Auto title");
+	const markerCount = h.state.entries.length;
+
+	await h.emit("session_info_changed", { name: "acme-Auto title" });
+	expect(h.state.name).toBe("acme-Auto title");
+	expect(h.state.entries.length).toBe(markerCount);
+
+	h.state.name = null;
+	await h.emit("session_info_changed", { name: "" });
+	expect(h.state.name).toBe("acme-Auto title");
+	expect(h.state.entries.length).toBe(markerCount + 1);
+	expect(h.state.entries[h.state.entries.length - 1].customType).toBe("auto-session-name");
+});
+
+test("an external session rename cancels a pending generated /rename", async () => {
+	const entries = [userMsg("hello")];
+	const large = model("example", "example-large");
+	const h = createHarness({
+		entries,
+		active: large,
+		available: [large],
+		reply: named("acme", "Generated title"),
+		delayMs: 30,
+	});
+	extension(h.pi);
+	await h.start();
+	await h.invoke("rename", "");
+	h.state.name = "External manual";
+	await h.emit("session_info_changed", { name: "External manual" });
+	await sleep(50);
+	expect(h.state.name).toBe("External manual");
+	expect(h.state.calls).toBe(1);
+	expect(h.state.notifications).not.toContain("info:Session renamed to: acme-Generated title");
+});
+
+test("session shutdown aborts an in-flight auto title", async () => {
+	const large = model("example", "example-large");
+	const h = createHarness({ active: large, available: [large], reply: named("acme", "Late title"), delayMs: 25 });
+	extension(h.pi);
+	await h.start();
+	await h.emit("before_agent_start", { messageType: "user", prompt: "hello" });
+	await h.emit("session_shutdown", {});
+	await sleep(45);
+	expect(h.state.name).toBeNull();
+	expect(h.state.entries.length).toBe(0);
+});
+
+test("resume recognizes an AI-owned name and does not regenerate", async () => {
+	const large = model("example", "example-large");
+	const entries = [
+		{ type: "custom", id: "c1", customType: "auto-session-name", data: { title: "acme-AI title", nameEntryId: "info-1" } },
+		{ type: "session_info", id: "info-1", name: "acme-AI title" },
+	];
+	const h = createHarness({
+		entries,
+		branch: [userMsg("hello")],
+		name: "acme-AI title",
+		active: large,
+		available: [large],
+		reply: named("acme", "New AI"),
+	});
+	extension(h.pi);
+	await h.start();
+	await h.prompt("hello again");
+	expect(h.state.name).toBe("acme-AI title");
+	expect(h.state.calls).toBe(0);
 });

@@ -1,0 +1,33 @@
+{
+  "name": "pi-session-naming",
+  "version": "0.1.0",
+  "description": "Automatic session naming for Pi with separate AI and user title layers.",
+  "keywords": [
+    "pi-package",
+    "pi",
+    "session",
+    "naming"
+  ],
+  "license": "MIT",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/cshunke/pi-session-naming.git"
+  },
+  "homepage": "https://github.com/cshunke/pi-session-naming#readme",
+  "bugs": {
+    "url": "https://github.com/cshunke/pi-session-naming/issues"
+  },
+  "pi": {
+    "extensions": [
+      "./extensions/auto-session-name.ts"
+    ]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "scripts": {
+    "test": "bun test"
+  }
+}

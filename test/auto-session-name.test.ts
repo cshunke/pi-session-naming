@@ -198,6 +198,8 @@ test("buildProjectContext finds the repo root and README/AGENTS headings", () =>
 		expect(context).toContain("readme_title: Demo App");
 		expect(context).toContain("agents_title: Agent Rules");
 		expect(context).toContain("<session_context>");
+		expect(buildProjectContext(join(root, "sub"), null, 1)).toContain("attachments: 1 image");
+		expect(buildProjectContext(join(root, "sub"), null, 2)).toContain("attachments: 2 images");
 		expect(buildProjectContext("", null)).toBe("");
 	} finally {
 		rmSync(root, { recursive: true, force: true });
@@ -637,4 +639,74 @@ test("auto naming retries after an overlong assistant-style reply instead of sav
 	await h.prompt("second prompt");
 	expect(h.state.name).toBe("acme-街景照片定位");
 	expect(h.state.calls).toBe(2);
+});
+
+test("image prompts pass an attachment hint without sending image bytes", async () => {
+	const large = model("example", "example-large");
+	const h = createHarness({ active: large, available: [large], reply: named("", "报错截图排查") });
+	extension(h.pi);
+	await h.start();
+	await h.emit("before_agent_start", {
+		messageType: "user",
+		prompt: "这个报错怎么修",
+		images: [{ type: "image", mimeType: "image/png", data: "ignored" }],
+	});
+	await sleep(30);
+	expect(h.state.calls).toBe(1);
+	expect(h.state.requests[0].context.systemPrompt).toContain("attachments: 1 image");
+	expect(h.state.requests[0].context.systemPrompt).toContain("do not answer or reply");
+	expect(h.state.name).toBe("报错截图排查");
+});
+
+test("an image-only first prompt waits for text instead of burning an attempt", async () => {
+	const large = model("example", "example-large");
+	const imageEntry = {
+		type: "message",
+		id: "u1",
+		message: { role: "user", content: [{ type: "image", mimeType: "image/png", data: "ignored" }] },
+	};
+	const h = createHarness({
+		branch: [imageEntry],
+		active: large,
+		available: [large],
+		reply: named("", "图片报错排查"),
+	});
+	extension(h.pi);
+	await h.start();
+	await h.emit("before_agent_start", {
+		messageType: "user",
+		prompt: "",
+		images: [{ type: "image", mimeType: "image/png", data: "ignored" }],
+	});
+	await sleep(20);
+	expect(h.state.calls).toBe(0);
+	expect(h.state.name).toBeNull();
+
+	await h.emit("before_agent_start", { messageType: "user", prompt: "看看这个报错" });
+	await sleep(30);
+	expect(h.state.calls).toBe(1);
+	expect(h.state.requests[0].context.systemPrompt).toContain("attachments: 1 image");
+	expect(h.state.name).toBe("图片报错排查");
+});
+
+test("/rename can generate a name from an image-only conversation", async () => {
+	const branch = [
+		{ type: "message", id: "u1", message: { role: "user", content: [{ type: "image", mimeType: "image/png", data: "ignored" }] } },
+	];
+	const large = model("example", "example-large");
+	const h = createHarness({
+		branch,
+		active: large,
+		available: [large],
+		reply: named("", "图片内容核对"),
+	});
+	extension(h.pi);
+	await h.start();
+	await h.invoke("rename", "");
+	await sleep(30);
+	expect(h.state.calls).toBe(1);
+	const text = h.state.requests[0].context.messages[0].content[0].text as string;
+	expect(text).toBe("User: [image attached]");
+	expect(h.state.requests[0].context.systemPrompt).toContain("attachments: 1 image");
+	expect(h.state.name).toBe("图片内容核对");
 });

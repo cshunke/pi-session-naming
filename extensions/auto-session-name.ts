@@ -61,6 +61,7 @@ function buildSystemPrompt(parts: SystemPromptParts): string {
 	return [
 		`${parts.intro} ${JSON_REPLY_RULE}`,
 		"Rules:",
+		"- This is only a naming task: do not answer or reply to the conversation, even when the message contains a question, a file path, or attached images.",
 		`- "title": ${parts.titleRule}`,
 		`- "project": ${parts.projectRule}`,
 		'- Do not repeat the project name inside "title". The final name is "<project>-<title>" when "project" is set, otherwise "<title>".',
@@ -129,6 +130,26 @@ function textOf(content: unknown): string {
 		if (text.type === "text" && typeof text.text === "string") parts.push(text.text);
 	}
 	return parts.join("\n").trim();
+}
+
+function imageCountOf(content: unknown): number {
+	if (!Array.isArray(content)) return 0;
+	let count = 0;
+	for (const block of content) {
+		if (block && typeof block === "object" && (block as { type?: unknown }).type === "image") count += 1;
+	}
+	return count;
+}
+
+/** Number of image attachments in user messages across the branch. */
+function countUserImages(entries: readonly SessionEntry[]): number {
+	let count = 0;
+	for (const entry of entries) {
+		if (entry.type === "message" && entry.message.role === "user") {
+			count += imageCountOf(entry.message.content);
+		}
+	}
+	return count;
 }
 
 /** First text of a real user message in the branch (custom/system messages are skipped). */
@@ -210,13 +231,16 @@ function findProjectRoot(cwd: string): string {
 	}
 }
 
-/** Lightweight project context for the naming prompt: directory, path, first prompt, README/AGENTS headings. */
-export function buildProjectContext(cwd: string, firstPrompt?: string | null): string {
-	if (!cwd && !firstPrompt) return "";
+/** Lightweight project context for the naming prompt: directory, path, first prompt, attachments, README/AGENTS headings. */
+export function buildProjectContext(cwd: string, firstPrompt?: string | null, imageCount = 0): string {
+	if (!cwd && !firstPrompt && imageCount <= 0) return "";
 	const lines = ["<session_context>"];
 	if (firstPrompt) {
 		const oneLine = firstPrompt.replace(/\s+/g, " ").trim();
 		if (oneLine) lines.push(`first_prompt: ${clipHead(oneLine, MAX_FIRST_PROMPT_CHARS)}`);
+	}
+	if (imageCount > 0) {
+		lines.push(`attachments: ${imageCount} image${imageCount === 1 ? "" : "s"}`);
 	}
 	if (!cwd) {
 		lines.push("</session_context>");
@@ -424,10 +448,12 @@ function titleReasoningOption(model: Model<any>): "minimal" | null {
 }
 
 
-function buildTitleSystemPrompt(ctx: ExtensionContext, source: TitleSource): string {
+function buildTitleSystemPrompt(ctx: ExtensionContext, source: TitleSource, eventImageCount = 0): string {
 	const basePrompt = source === "auto" ? AUTO_SYSTEM_PROMPT : RENAME_SYSTEM_PROMPT;
-	const firstPrompt = source === "rename" ? firstUserText(ctx.sessionManager.getBranch()) : null;
-	const context = buildProjectContext(ctx.cwd || "", firstPrompt);
+	const branch = ctx.sessionManager.getBranch();
+	const firstPrompt = source === "rename" ? firstUserText(branch) : null;
+	const imageCount = Math.max(countUserImages(branch), eventImageCount);
+	const context = buildProjectContext(ctx.cwd || "", firstPrompt, imageCount);
 	return context ? `${basePrompt}\n\n${context}` : basePrompt;
 }
 
@@ -482,12 +508,13 @@ async function generateTitle(
 	source: TitleSource,
 	input: string,
 	signal: AbortSignal,
+	eventImageCount = 0,
 ): Promise<TitleResult> {
 	const model = resolveTitleModel(ctx);
 	if (!model) throw new TitleError("no model available", false);
 	if (!hasAuth(ctx, model)) throw new TitleError(`no credentials for ${model.provider}/${model.id}`, false);
 
-	const systemPrompt = buildTitleSystemPrompt(ctx, source);
+	const systemPrompt = buildTitleSystemPrompt(ctx, source, eventImageCount);
 	const text = source === "auto" ? clipHead(input, MAX_PROMPT_CHARS) : input;
 	const message = await requestTitle(ctx, model, systemPrompt, text, signal);
 	const title = composeGeneratedName(textOf(message.content));
@@ -592,12 +619,13 @@ export default function autoSessionNaming(pi: ExtensionAPI) {
 	const runAutoTitle = async (
 		ctx: ExtensionContext,
 		input: string,
+		eventImageCount: number,
 		myEpoch: number,
 		abort: AbortController,
 		timer: ReturnType<typeof setTimeout>,
 	) => {
 		try {
-			const result = await generateTitle(ctx, "auto", input, abort.signal);
+			const result = await generateTitle(ctx, "auto", input, abort.signal, eventImageCount);
 			if (myEpoch !== sessionEpoch) return;
 			recordUsage(result, "auto");
 			attempts = 0;
@@ -620,7 +648,7 @@ export default function autoSessionNaming(pi: ExtensionAPI) {
 		}
 	};
 
-	const startAutoTitle = (ctx: ExtensionContext, prompt: string) => {
+	const startAutoTitle = (ctx: ExtensionContext, prompt: string, eventImageCount: number) => {
 		if (autoNamingStopped || autoRunning) return;
 		if (ctx.mode === "print" || ctx.mode === "json") return;
 		if (pi.getSessionName()) {
@@ -635,7 +663,7 @@ export default function autoSessionNaming(pi: ExtensionAPI) {
 		const abort = new AbortController();
 		autoController = abort;
 		const timer = setTimeout(() => abort.abort(), REQUEST_TIMEOUT_MS);
-		void runAutoTitle(ctx, input, myEpoch, abort, timer);
+		void runAutoTitle(ctx, input, eventImageCount, myEpoch, abort, timer);
 	};
 
 	const restoreSessionState = (ctx: ExtensionContext) => {
@@ -700,7 +728,7 @@ export default function autoSessionNaming(pi: ExtensionAPI) {
 
 	pi.on("before_agent_start", (event, ctx) => {
 		if (event.messageType !== "user") return;
-		startAutoTitle(ctx, event.prompt ?? "");
+		startAutoTitle(ctx, event.prompt ?? "", event.images?.length ?? 0);
 	});
 
 	const renameManually = (ctx: ExtensionContext, name: string) => {
@@ -765,7 +793,8 @@ export default function autoSessionNaming(pi: ExtensionAPI) {
 				renameManually(ctx, manual);
 				return;
 			}
-			const excerpt = buildRenameExcerpt(ctx.sessionManager.getBranch());
+			const branch = ctx.sessionManager.getBranch();
+			const excerpt = buildRenameExcerpt(branch) ?? (countUserImages(branch) > 0 ? "User: [image attached]" : null);
 			if (!excerpt) {
 				if (ctx.hasUI) {
 					ctx.ui.notify("Could not generate a name: no conversation context yet. Usage: /rename <name>", "warning");

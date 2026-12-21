@@ -613,3 +613,28 @@ test("resume recognizes an AI-owned name and does not regenerate", async () => {
 	expect(h.state.name).toBe("acme-AI title");
 	expect(h.state.calls).toBe(0);
 });
+
+test("generated names reject long assistant-style replies", () => {
+	const longReply = "这是一段模型误输出的完整助手回复它包含多个分句并且长度远远超过正常标题不应该被当成会话名称保存下来".repeat(2);
+	expect(composeGeneratedName(longReply)).toBeNull();
+	expect(composeGeneratedName(JSON.stringify({ project: "", title: longReply }))).toBeNull();
+	expect(composeGeneratedName(JSON.stringify({ project: "acme", title: "短标题" }))).toBe("acme-短标题");
+});
+
+test("auto naming retries after an overlong assistant-style reply instead of saving it", async () => {
+	const large = model("example", "example-large");
+	const longReply = "这是一段模型误输出的完整助手回复它包含多个分句并且长度远远超过正常标题不应该被当成会话名称保存下来".repeat(2);
+	const h = createHarness({
+		active: large,
+		available: [large],
+		replies: [{ text: longReply }, named("acme", "街景照片定位")],
+	});
+	extension(h.pi);
+	await h.start();
+	await h.prompt("first prompt");
+	expect(h.state.name).toBeNull();
+	expect(h.state.entries.length).toBe(0);
+	await h.prompt("second prompt");
+	expect(h.state.name).toBe("acme-街景照片定位");
+	expect(h.state.calls).toBe(2);
+});

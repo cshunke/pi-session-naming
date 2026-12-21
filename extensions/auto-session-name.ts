@@ -36,6 +36,7 @@ export const MARKER = "auto-session-name";
 export const MODEL_ENV = "PI_SESSION_NAME_MODEL";
 
 const MAX_NAME_CHARS = 200;
+const MAX_TITLE_CHARS = 60;
 const MAX_PROMPT_CHARS = 2000;
 const MAX_RENAME_CONTEXT_CHARS = 1000;
 const MAX_AUTO_ATTEMPTS = 3;
@@ -257,7 +258,7 @@ export function cleanTitle(raw: string): string | null {
 	title = title.replace(/^[*"'`“‘「『《]+/, "").replace(/[*"'`”’」』》]+$/, "");
 	title = title.replace(/[。．.!！?？,，、;；:：]+$/u, "");
 	title = sanitizeName(title);
-	if (!title || REFUSAL.test(title)) return null;
+	if (!title || [...title].length > MAX_TITLE_CHARS || REFUSAL.test(title)) return null;
 	return title;
 }
 
@@ -511,7 +512,7 @@ function readStoredTitleState(entries: readonly SessionEntry[]): StoredTitleStat
 	for (const entry of entries) {
 		if (entry.type === "custom" && entry.customType === MARKER) {
 			const data = entry.data as MarkerData | null;
-			if (data && typeof data.title === "string") {
+			if (data && typeof data.title === "string" && cleanTitle(data.title)) {
 				aiTitle = data.title;
 				nameEntryId = typeof data.nameEntryId === "string" ? data.nameEntryId : null;
 			}
